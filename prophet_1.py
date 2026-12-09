@@ -101,7 +101,7 @@ def bt_params_tuple(bt_initial_days, bt_period_days, bt_horizon_days, freq,
         float(seasonality_prior_scale),
         str(manual_changepoints).strip(),
         str(seasonality_mode),
-        bool(use_log_y),
+        bool(use_log_y), "raw_metrics_v2",
     )
 
 def safe_log1p(y: pd.Series) -> pd.Series:
@@ -222,6 +222,60 @@ def stability_sweep_trends(train_df_model_scale: pd.DataFrame,
         curves.append(pd.Series(pred["trend"].astype(float).values, name=str(cps)))
     trend_mat = pd.concat(curves, axis=1)
     return trend_mat
+
+def short_history_scenario(train, df, future, forecast, cols, events, log_y, cps, sps, mode):
+    # Complete cases only; never backfill unavailable historical observations.
+    observed = train.dropna(subset=cols).sort_values("ds")
+    if len(observed) < max(6, len(cols) + 3):
+        raise ValueError("Too few complete regressor observations. Select fewer regressors.")
+    start = observed["ds"].min()
+    pre = train.loc[train["ds"] < start, ["ds", "y"]]
+    if len(pre) < 12:
+        raise ValueError("Short-history mode requires at least 12 pre-regime observations.")
+    base = Prophet(changepoint_prior_scale=cps, seasonality_prior_scale=sps,
+                   seasonality_mode=mode)
+    base.fit(pre)
+    expected = base.predict(observed[["ds"]])["yhat"].to_numpy()
+    residual = observed["y"].to_numpy() - expected
+    x = observed[cols].to_numpy(dtype=float)
+    center = x.mean(axis=0)
+    scale = x.std(axis=0)
+    scale[scale == 0] = 1
+    z = (x - center) / scale
+    intercept = residual.mean()
+    # Fixed strong ridge penalty; no tuning on eleven observations.
+    alpha = 10.0
+    beta = np.linalg.solve(z.T @ z + alpha * np.eye(len(cols)), z.T @ (residual - intercept))
+    st.write("Complete regressor observations:", len(observed), "Regime start:", start.date())
+    st.dataframe(pd.DataFrame({"regressor": cols, "coefficient_per_sd_model_scale": beta}))
+    dates = future.loc[future["ds"] > train["ds"].max(), ["ds"]].copy()
+    if dates.empty:
+        raise ValueError("Specify future periods or supply future rows for scenario modelling.")
+    values = dates.merge(df[["ds"] + cols], on="ds", how="left")
+    for c in cols:
+        values[c] = values[c].fillna(0) if c in events else values[c].ffill().fillna(observed[c].iloc[-1])
+    baseline = base.predict(dates)["yhat"].to_numpy()
+    adjusted = baseline + intercept + ((values[cols].to_numpy(dtype=float) - center) / scale) @ beta
+    inv = np.expm1 if log_y else lambda v: v
+    result = dates.copy()
+    result["full_history_baseline"] = inv(forecast.set_index("ds").loc[dates["ds"], "yhat"].to_numpy())
+    result["pre_regime_baseline"] = inv(baseline)
+    result["new_normal"] = inv(baseline + intercept)
+    result["regressor_adjusted"] = inv(adjusted)
+    for c in cols:
+        result["assumption_" + c] = values[c].to_numpy()
+    st.warning("Scenario assumptions: missing future events default to zero; other regressors carry forward. Ridge penalty = 10; no causal interpretation or validated scenario intervals. Pre-regime model uses automatic changepoints.")
+    return result
+
+
+def raw_cv(cv, log_y):
+    cv = cv.copy()
+    if log_y:
+        for c in ["y", "yhat", "yhat_lower", "yhat_upper"]:
+            if c in cv:
+                cv[c] = np.expm1(cv[c])
+    return cv
+
 
 def suggest_event_like(cols: list[str]) -> list[str]:
     # Heuristic: people often name these like event_, shock_, promo_, campaign_
@@ -395,6 +449,7 @@ st.info(f"Available regressors: {', '.join(all_regressors) if all_regressors els
 # ----------------------------
 # Regressor selection (no re-upload needed)
 # ----------------------------
+regressor_mode = st.sidebar.selectbox("Regressor modelling", ["Standard", "Short-history", "None"])
 st.sidebar.subheader("Regressors to include")
 selected_regressors = st.sidebar.multiselect(
     "Select regressors for this run",
@@ -413,6 +468,14 @@ event_regressors = st.sidebar.multiselect(
     help="Event flags should NOT be carried into the future. They default to 0 for future dates."
 )
 st.session_state.event_regressors = event_regressors
+short_cols = selected_regressors.copy() if regressor_mode == "Short-history" else []
+short_events = event_regressors.copy()
+if regressor_mode != "Standard":
+    selected_regressors = []
+    event_regressors = []
+if regressor_mode == "Short-history" and not short_cols:
+    st.warning("Select at least one regressor for short-history mode.")
+    st.stop()
 
 # ----------------------------
 # Validate + coerce types
@@ -430,7 +493,7 @@ try:
         st.stop()
     data[metric_col] = metric_coerced
 
-    for reg_col in selected_regressors:
+    for reg_col in selected_regressors + short_cols:
         reg_coerced = coerce_numeric_allow_blanks(data[reg_col])
         bad_reg = find_true_non_numeric_examples(data[reg_col], reg_coerced)
         if bad_reg:
@@ -548,6 +611,13 @@ try:
                 raise ValueError(f"Regressor '{reg_col}' still contains missing prediction values.")
 
         forecast = model.predict(future)
+        scenario = None
+        if short_cols:
+            scenario = short_history_scenario(train_df, df, future, forecast, short_cols, short_events, use_log_y, changepoint_prior_scale, seasonality_prior_scale, seasonality_mode)
+            st.subheader("Short-history regressor scenarios (exploratory)")
+            st.caption("Baseline forecast remains unchanged. Adjusted scenarios are not validated predictions and have no calibrated intervals.")
+            st.dataframe(scenario)
+            st.plotly_chart(px.line(scenario, x="ds", y=["full_history_baseline", "pre_regime_baseline", "new_normal", "regressor_adjusted"]), use_container_width=True)
 
         # Convert yhat back to raw scale for display if log used
         pred = forecast[["ds", "yhat", "yhat_lower", "yhat_upper"]].copy()
@@ -609,6 +679,8 @@ try:
 
         if run_backtest:
             st.subheader("Backtest Results (Main model)")
+            if short_cols:
+                st.info("Backtest evaluates the full-history Prophet baseline only; the short-history adjustment is not validated.")
 
             current_params = bt_params_tuple(
                 bt_initial_days, bt_period_days, bt_horizon_days,
@@ -651,6 +723,7 @@ try:
                             horizon=horizon,
                             parallel=None,
                         )
+                        cv_df = raw_cv(cv_df, use_log_y)
                         perf_df = performance_metrics(cv_df)
                         cv_df, perf_df = normalize_backtest_frames(cv_df, perf_df)
 
@@ -717,7 +790,7 @@ try:
                 base_params = (
                     int(bt_initial_days), int(bt_period_days), int(bt_horizon_days),
                     float(changepoint_prior_scale), float(seasonality_prior_scale),
-                    str(seasonality_mode), bool(use_log_y)
+                    str(seasonality_mode), bool(use_log_y), "raw_metrics_v2"
                 )
                 recompute_base = (
                     st.session_state.bt_cv_base_df is None
@@ -741,6 +814,8 @@ try:
                             bt_period_days=int(bt_period_days),
                             bt_horizon_days=int(bt_horizon_days),
                         )
+                        cv_base = raw_cv(cv_base, use_log_y)
+                        perf_base = performance_metrics(cv_base)
                         st.session_state.bt_cv_base_df = cv_base
                         st.session_state.bt_perf_base_df = perf_base
                         st.session_state.bt_base_params = base_params
@@ -824,6 +899,8 @@ try:
         # -----------------------
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w") as zf:
+            if scenario is not None:
+                zf.writestr("short_history_scenarios.csv", scenario.to_csv(index=False))
             csv_combined = io.StringIO()
             combined.to_csv(csv_combined, index=False)
             zf.writestr("combined_data.csv", csv_combined.getvalue())
