@@ -259,7 +259,17 @@ def short_history_scenario(train, df, future, forecast, cols, events, log_y, cps
         raise ValueError("Specify future periods or supply future rows for scenario modelling.")
     values = dates.merge(df[["ds"] + cols], on="ds", how="left")
     for c in cols:
-        values[c] = values[c].fillna(0) if c in events else values[c].ffill().fillna(observed[c].iloc[-1])
+        if c in events:
+            values[c] = values[c].fillna(0)
+        else:
+            origin = observed["ds"].min()
+            t = (observed["ds"] - origin).dt.total_seconds().to_numpy() / 86400
+            future_t = (values["ds"] - origin).dt.total_seconds().to_numpy() / 86400
+            slope, intercept_x = np.polyfit(t, observed[c].to_numpy(dtype=float), 1)
+            projected = intercept_x + slope * future_t
+            if observed[c].ge(0).all():
+                projected = np.maximum(projected, 0)
+            values[c] = values[c].fillna(pd.Series(projected, index=values.index))
     baseline = base.predict(dates.merge(prediction_inputs[["ds"] + active], on="ds", how="left"))["yhat"].to_numpy()
     adjusted = baseline + intercept + ((values[cols].to_numpy(dtype=float) - center) / scale) @ beta
     inv = np.expm1 if log_y else lambda v: v
@@ -270,7 +280,7 @@ def short_history_scenario(train, df, future, forecast, cols, events, log_y, cps
     result["regressor_adjusted"] = inv(adjusted)
     for c in cols:
         result["assumption_" + c] = values[c].to_numpy()
-    st.warning("Scenario assumptions: missing future events default to zero; other regressors carry forward. Ridge penalty = 10; no causal interpretation or validated scenario intervals. Pre-regime model uses automatic changepoints.")
+    st.warning("Scenario assumptions: missing future events default to zero; short-history regressors use a fitted linear trend unless future values are supplied (nonnegative historical series are floored at zero). Ridge penalty = 10; no causal interpretation or validated scenario intervals. Pre-regime model uses automatic changepoints.")
     return result
 
 
