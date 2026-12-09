@@ -460,9 +460,9 @@ try:
     # Apply target transform (model scale)
     df["y"] = safe_log1p(df["y_raw"]) if use_log_y else df["y_raw"]
 
-    # Resolve frequency
+    # Resolve frequency using current pandas offset aliases.
     if freq_choice == "Infer Automatically":
-        inferred = pd.infer_freq(df["ds"])
+        inferred = pd.infer_freq(df["ds"]) if len(df) >= 3 else None
         if inferred:
             freq = inferred
             st.info(f"Inferred frequency: {freq}")
@@ -470,31 +470,43 @@ try:
             freq = "D"
             st.warning("Could not infer frequency. Defaulting to Daily ('D').")
     else:
-        freq_map = {"Daily": "D", "Weekly": "W", "Monthly": "M", "Yearly": "Y"}
+        freq_map = {"Daily": "D", "Weekly": "W", "Monthly": "MS", "Yearly": "YE"}
         freq = freq_map[freq_choice]
+        if freq_choice == "Weekly" and df["ds"].dt.dayofweek.nunique() == 1:
+            freq = "W-" + ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"][df["ds"].dt.dayofweek.iloc[0]]
+        elif freq_choice == "Yearly" and df["ds"].dt.is_year_start.all():
+            freq = "YS"
 
     st.write("Processed Data (pre-resample):", df[["ds", "y_raw", "y"] + selected_regressors].head())
 
     with st.spinner("Running forecast..."):
-        # Resample
+        # Reject misaligned dates instead of silently dropping observations.
+        original_dates = pd.DatetimeIndex(df["ds"])
+        aligned_dates = pd.date_range(original_dates.min(), original_dates.max(), freq=freq)
+        if not original_dates.isin(aligned_dates).all():
+            raise ValueError(f"Some input dates do not align with frequency {freq}. Choose the correct frequency.")
         df = df.set_index("ds").asfreq(freq).reset_index()
 
-        # Fill regressors after resampling (only selected ones)
-        for reg_col in selected_regressors:
-            if reg_col in df.columns and df[reg_col].isna().any():
-                st.warning(
-                    f"Regressor '{reg_col}' has missing values after resampling. "
-                    f"Forward/back-filling so Prophet can run."
-                )
-                df[reg_col] = df[reg_col].ffill().bfill()
-
-        # Split train vs future blanks (based on raw y)
-        train_df = df[df["y_raw"].notna()].copy()
-        missing_future_df = df[df["y_raw"].isna()].copy()
-
-        if train_df.empty:
+        # Separate historical dates from future dates before filling regressors.
+        last_actual = df.loc[df["y_raw"].notna(), "ds"].max()
+        if pd.isna(last_actual):
             st.error("No historical (non-null) metric values found to train on.")
             st.stop()
+        historical = df["ds"] <= last_actual
+        for reg_col in selected_regressors:
+            hist_values = df.loc[historical, reg_col]
+            if hist_values.isna().any():
+                st.warning(f"Regressor '{reg_col}' has missing historical values. Filling historical gaps only.")
+                if reg_col in event_regressors:
+                    hist_values = hist_values.fillna(0.0)
+                else:
+                    hist_values = hist_values.ffill().bfill()
+                if hist_values.isna().any():
+                    raise ValueError(f"Regressor '{reg_col}' has no usable historical values.")
+                df.loc[historical, reg_col] = hist_values
+
+        train_df = df.loc[df["y_raw"].notna()].copy()
+        missing_future_df = df.loc[~historical].copy()
 
         # Build model
         model = Prophet(
@@ -513,24 +525,27 @@ try:
 
         model.fit(train_df[["ds", "y"] + selected_regressors])
 
-        # Build future
+        # Predict historical dates with their real regressors and future dates
+        # with supplied values or explicit defaults.
         if not missing_future_df.empty:
-            future = missing_future_df[["ds"] + selected_regressors].copy()
-            st.info(f"Detected {len(missing_future_df)} blank metric rows. Forecasting those dates from your file.")
+            future = df[["ds"]].copy()
+            st.info(f"Detected {len(missing_future_df)} future rows. Forecasting those dates from your file.")
         else:
             future = model.make_future_dataframe(periods=int(forecast_periods), freq=freq)
+            # Include internal historical gaps as well as observed training dates.
+            future = pd.concat([df[["ds"]], future[["ds"]]], ignore_index=True).drop_duplicates().sort_values("ds").reset_index(drop=True)
 
-            # Fill regressors into future: event flags -> 0, others -> carry last observed
-            for reg_col in selected_regressors:
-                if reg_col in event_regressors:
-                    future[reg_col] = 0.0
-                else:
-                    last_val = (
-                        train_df[reg_col].dropna().iloc[-1]
-                        if reg_col in train_df.columns and train_df[reg_col].notna().any()
-                        else 0.0
-                    )
-                    future[reg_col] = float(last_val)
+        future = future.merge(df[["ds"] + selected_regressors], on="ds", how="left", validate="one_to_one")
+        future_mask = future["ds"] > last_actual
+        for reg_col in selected_regressors:
+            if reg_col in event_regressors:
+                future.loc[future_mask, reg_col] = future.loc[future_mask, reg_col].fillna(0.0)
+            else:
+                # Carry forward the last known value, including supplied future values.
+                filled = future[reg_col].ffill()
+                future.loc[future_mask, reg_col] = filled.loc[future_mask]
+            if future[reg_col].isna().any():
+                raise ValueError(f"Regressor '{reg_col}' still contains missing prediction values.")
 
         forecast = model.predict(future)
 
