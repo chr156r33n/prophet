@@ -328,7 +328,16 @@ if st.session_state.file_hash != fh:
 
 # Parse data if not already parsed
 if st.session_state.data_raw is None:
-    data = pd.read_csv(io.BytesIO(file_bytes))
+    try:
+        data = pd.read_csv(io.BytesIO(file_bytes))
+        if data.columns.duplicated().any():
+            raise ValueError("Duplicate column names detected.")
+        if data.empty:
+            raise ValueError("The uploaded CSV contains no data.")
+    except Exception as e:
+        st.error(f"CSV parsing failed: {e}")
+        st.exception(e)
+        st.stop()
     st.session_state.data_raw = data
     st.session_state.cols = list(data.columns)
 
@@ -397,6 +406,7 @@ try:
 
 except Exception as e:
     st.error(f"Failed to validate/coerce the uploaded file: {e}")
+    st.exception(e)
     st.stop()
 
 # ----------------------------
@@ -808,4 +818,5 @@ try:
         )
 
 except Exception as e:
-    st.error(f"Failed to process the uploaded file: {e}")
+    st.error(f"Forecast processing failed: {e}")
+    st.exception(e)
