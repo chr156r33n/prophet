@@ -223,19 +223,25 @@ def stability_sweep_trends(train_df_model_scale: pd.DataFrame,
     trend_mat = pd.concat(curves, axis=1)
     return trend_mat
 
-def short_history_scenario(train, df, future, forecast, cols, events, log_y, cps, sps, mode):
+def short_history_scenario(train, df, future, forecast, cols, events, log_y, cps, sps, mode, standard_cols, event_cols, event_prior, prediction_inputs):
     # Complete cases only; never backfill unavailable historical observations.
     observed = train.dropna(subset=cols).sort_values("ds")
     if len(observed) < max(6, len(cols) + 3):
         raise ValueError("Too few complete regressor observations. Select fewer regressors.")
     start = observed["ds"].min()
-    pre = train.loc[train["ds"] < start, ["ds", "y"]]
+    pre = train.loc[train["ds"] < start, ["ds", "y"] + standard_cols]
     if len(pre) < 12:
         raise ValueError("Short-history mode requires at least 12 pre-regime observations.")
     base = Prophet(changepoint_prior_scale=cps, seasonality_prior_scale=sps,
                    seasonality_mode=mode)
-    base.fit(pre)
-    expected = base.predict(observed[["ds"]])["yhat"].to_numpy()
+    active = [c for c in standard_cols if pre[c].nunique() > 1]
+    for c in active:
+        if c in event_cols:
+            base.add_regressor(c, prior_scale=event_prior, standardize=False, mode="additive")
+        else:
+            base.add_regressor(c)
+    base.fit(pre[["ds", "y"] + active])
+    expected = base.predict(observed[["ds"] + active])["yhat"].to_numpy()
     residual = observed["y"].to_numpy() - expected
     x = observed[cols].to_numpy(dtype=float)
     center = x.mean(axis=0)
@@ -254,7 +260,7 @@ def short_history_scenario(train, df, future, forecast, cols, events, log_y, cps
     values = dates.merge(df[["ds"] + cols], on="ds", how="left")
     for c in cols:
         values[c] = values[c].fillna(0) if c in events else values[c].ffill().fillna(observed[c].iloc[-1])
-    baseline = base.predict(dates)["yhat"].to_numpy()
+    baseline = base.predict(dates.merge(prediction_inputs[["ds"] + active], on="ds", how="left"))["yhat"].to_numpy()
     adjusted = baseline + intercept + ((values[cols].to_numpy(dtype=float) - center) / scale) @ beta
     inv = np.expm1 if log_y else lambda v: v
     result = dates.copy()
@@ -449,33 +455,18 @@ st.info(f"Available regressors: {', '.join(all_regressors) if all_regressors els
 # ----------------------------
 # Regressor selection (no re-upload needed)
 # ----------------------------
-regressor_mode = st.sidebar.selectbox("Regressor modelling", ["Standard", "Short-history", "None"])
-st.sidebar.subheader("Regressors to include")
-selected_regressors = st.sidebar.multiselect(
-    "Select regressors for this run",
-    options=all_regressors,
-    default=st.session_state.get("selected_regressors", all_regressors),
-    help="Pick which columns Prophet should use as regressors for this run."
-)
-st.session_state.selected_regressors = selected_regressors
-
-suggested_events = [c for c in suggest_event_like(selected_regressors)]
-st.sidebar.subheader("Event/shock regressors")
-event_regressors = st.sidebar.multiselect(
-    "Treat these as event flags (future defaults to 0)",
-    options=selected_regressors,
-    default=st.session_state.get("event_regressors", suggested_events),
-    help="Event flags should NOT be carried into the future. They default to 0 for future dates."
-)
-st.session_state.event_regressors = event_regressors
-short_cols = selected_regressors.copy() if regressor_mode == "Short-history" else []
-short_events = event_regressors.copy()
-if regressor_mode != "Standard":
-    selected_regressors = []
-    event_regressors = []
-if regressor_mode == "Short-history" and not short_cols:
-    st.warning("Select at least one regressor for short-history mode.")
-    st.stop()
+st.sidebar.subheader("Regressor treatments")
+treatments = {}
+for c in all_regressors:
+    options = ["Excluded", "Event flag", "Standard", "Short-history"]
+    default = 1 if c.lower().startswith("event_") else 0
+    treatments[c] = st.sidebar.selectbox(c, options, index=default, key="treatment_" + fh + c)
+event_regressors = [c for c in all_regressors if treatments[c] == "Event flag"]
+selected_regressors = [c for c in all_regressors if treatments[c] in ("Event flag", "Standard")]
+short_cols = [c for c in all_regressors if treatments[c] == "Short-history"]
+short_events = []
+event_prior = st.sidebar.number_input("Event prior scale", min_value=0.001, max_value=10.0, value=0.1, step=0.01)
+st.sidebar.caption("Event flags must be 0 or 1. Blank event values default to zero; blank short-history values remain missing.")
 
 # ----------------------------
 # Validate + coerce types
@@ -499,6 +490,8 @@ try:
         if bad_reg:
             st.error(f"Non-numeric values detected in regressor '{reg_col}'. Examples: {', '.join(bad_reg)}")
             st.stop()
+        if reg_col in event_regressors and not reg_coerced.dropna().isin([0, 1]).all():
+            raise ValueError(f"Event flag {reg_col} must contain only 0, 1 or blanks.")
         data[reg_col] = reg_coerced
 
 except Exception as e:
@@ -579,7 +572,10 @@ try:
         )
 
         for reg_col in selected_regressors:
-            model.add_regressor(reg_col)
+            if reg_col in event_regressors:
+                model.add_regressor(reg_col, prior_scale=event_prior, standardize=False, mode="additive")
+            else:
+                model.add_regressor(reg_col)
 
         if manual_changepoints.strip():
             cps = [pd.to_datetime(d.strip()) for d in manual_changepoints.split(",") if d.strip()]
@@ -611,9 +607,14 @@ try:
                 raise ValueError(f"Regressor '{reg_col}' still contains missing prediction values.")
 
         forecast = model.predict(future)
+        event_impact = None
+        if event_regressors:
+            event_impact = forecast[["ds"] + event_regressors].copy()
+            st.subheader("Estimated event contributions (model scale)")
+            st.dataframe(event_impact.loc[future[event_regressors].ne(0).any(axis=1).to_numpy()])
         scenario = None
         if short_cols:
-            scenario = short_history_scenario(train_df, df, future, forecast, short_cols, short_events, use_log_y, changepoint_prior_scale, seasonality_prior_scale, seasonality_mode)
+            scenario = short_history_scenario(train_df, df, future, forecast, short_cols, short_events, use_log_y, changepoint_prior_scale, seasonality_prior_scale, seasonality_mode, selected_regressors, event_regressors, event_prior, future)
             st.subheader("Short-history regressor scenarios (exploratory)")
             st.caption("Baseline forecast remains unchanged. Adjusted scenarios are not validated predictions and have no calibrated intervals.")
             st.dataframe(scenario)
@@ -680,7 +681,9 @@ try:
         if run_backtest:
             st.subheader("Backtest Results (Main model)")
             if short_cols:
-                st.info("Backtest evaluates the full-history Prophet baseline only; the short-history adjustment is not validated.")
+                st.info("Backtest evaluates Prophet including selected standard regressors and events, not the short-history adjustment.")
+            if event_regressors:
+                st.warning("Event-aware CV uses actual held-out event flags (retrospective/oracle evaluation), not necessarily events known at cutoff.")
 
             current_params = bt_params_tuple(
                 bt_initial_days, bt_period_days, bt_horizon_days,
@@ -690,6 +693,7 @@ try:
                 seasonality_mode, use_log_y
             )
 
+            current_params = current_params + (float(event_prior),)
             recompute = (
                 st.session_state.bt_cv_df is None
                 or st.session_state.bt_perf_df is None
@@ -901,6 +905,9 @@ try:
         with zipfile.ZipFile(buffer, "w") as zf:
             if scenario is not None:
                 zf.writestr("short_history_scenarios.csv", scenario.to_csv(index=False))
+            if event_impact is not None:
+                zf.writestr("event_contributions_model_scale.csv", event_impact.to_csv(index=False))
+            zf.writestr("regressor_configuration.csv", pd.DataFrame({"column": list(treatments), "treatment": list(treatments.values()), "event_prior_scale": event_prior}).to_csv(index=False))
             csv_combined = io.StringIO()
             combined.to_csv(csv_combined, index=False)
             zf.writestr("combined_data.csv", csv_combined.getvalue())
