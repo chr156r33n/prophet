@@ -1,6 +1,7 @@
 import streamlit as st
 from prophet import Prophet
-from prophet.plot import plot_plotly, plot_components_plotly
+from prophet.plot import plot_components_plotly
+import plotly.graph_objects as go
 from prophet.diagnostics import cross_validation, performance_metrics
 import pandas as pd
 import numpy as np
@@ -13,6 +14,39 @@ import hashlib
 # ----------------------------
 # Helpers
 # ----------------------------
+def plot_forecast_plotly(model: Prophet, forecast: pd.DataFrame):
+    """Plot historical observations and forecast without Prophet's plot_plotly."""
+    fig = go.Figure()
+    pred = forecast.sort_values("ds")
+    if {"yhat_lower", "yhat_upper"}.issubset(pred.columns):
+        fig.add_trace(go.Scatter(
+            x=pred["ds"], y=pred["yhat_upper"], mode="lines",
+            line=dict(width=0), hoverinfo="skip", showlegend=False,
+        ))
+        fig.add_trace(go.Scatter(
+            x=pred["ds"], y=pred["yhat_lower"], mode="lines",
+            line=dict(width=0), fill="tonexty",
+            fillcolor="rgba(31, 119, 180, 0.18)",
+            name=f"{model.interval_width:.0%} uncertainty interval",
+            hoverinfo="skip",
+        ))
+    fig.add_trace(go.Scatter(
+        x=pred["ds"], y=pred["yhat"], mode="lines",
+        name="Forecast", line=dict(color="#1f77b4"),
+    ))
+    history = model.history
+    if history is not None and not history.empty:
+        fig.add_trace(go.Scatter(
+            x=history["ds"], y=history["y"], mode="markers",
+            name="Historical observations", marker=dict(color="#444444", size=5),
+        ))
+    fig.update_layout(
+        xaxis_title="Date", yaxis_title="Metric (model scale)",
+        hovermode="x unified",
+    )
+    return fig
+
+
 def file_hash_bytes(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
@@ -545,7 +579,7 @@ try:
         st.plotly_chart(fig_yoy, use_container_width=True)
 
         st.write("Forecast Plot:")
-        fig_forecast = plot_plotly(model, forecast)
+        fig_forecast = plot_forecast_plotly(model, forecast)
         st.plotly_chart(fig_forecast, use_container_width=True)
 
         st.write("Decomposition Plot:")
