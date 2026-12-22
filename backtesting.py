@@ -1,6 +1,7 @@
 """Rolling-origin evaluation on raw target units; no held-out values in predictive mode."""
 import numpy as np
 import pandas as pd
+from regressor_projection import project_regressor
 
 
 def parse_dates(values, style="UK / ISO"):
@@ -68,7 +69,7 @@ def raw_predictions(frame, log_y, max_training=None):
     return result
 
 
-def fold_inputs(history, validation, regressors, events, mode):
+def fold_inputs(history, validation, regressors, events, mode, settings=None, freq="MS", projection_model_class=None):
     """Fill solely from training history, then use declared evaluation assumptions."""
     train = history.copy()
     future = validation[["ds"]].copy()
@@ -76,24 +77,28 @@ def fold_inputs(history, validation, regressors, events, mode):
     for col in regressors:
         series = train[col].fillna(0) if col in events else train[col].ffill()
         train[col] = series
-        observed = series.dropna()
+        observed = series[train.y_raw.notna()].dropna()
         if observed.nunique() < 2:
             continue  # a constant/unseen regressor cannot be learned in this fold
         active.append(col)
-        default = 0. if col in events else observed.iloc[-1]
+        default = 0. if col in events else series.dropna().iloc[-1]
         if mode == "Retrospective":
             future[col] = validation[col].to_numpy()
             if col in events:
                 future[col] = future[col].fillna(0)
             else:
                 future[col] = future[col].ffill().fillna(default)
-        else:
+        elif col in events:
             future[col] = default
+        else:
+            projected = project_regressor(history, future.ds, col, settings or {}, freq,
+                                          model_class=projection_model_class)
+            future[col] = projected.value.to_numpy()
     train = train.dropna(subset=["y_raw"] + active)
     return train, future, active
 
 
-def rolling_cv(data, settings, freq, regressors=(), events=(), model_class=None):
+def rolling_cv(data, settings, freq, regressors=(), events=(), model_class=None, projection_model_class=None):
     """Calendar-aligned monthly windows; day windows for other frequencies."""
     data = data.sort_values("ds").reset_index(drop=True)
     actual = data[data.y_raw.notna()]
@@ -110,11 +115,11 @@ def rolling_cv(data, settings, freq, regressors=(), events=(), model_class=None)
         raise ValueError("Insufficient history for a complete backtest window; reduce the horizon or initial window.")
     results = []
     for cutoff, end_date in cutoffs:
-        hist = data[(data.ds <= cutoff) & (data.ds >= start)]
+        hist = data[data.ds <= cutoff]
         valid = actual[(actual.ds > cutoff) & (actual.ds <= end_date)].copy()
         if valid.empty or (monthly and len(valid) != horizon):
             continue
-        train, future, active = fold_inputs(hist, valid, regressors, events, settings["cv_mode"])
+        train, future, active = fold_inputs(hist, valid, regressors, events, settings["cv_mode"], settings, freq, projection_model_class)
         if len(train) < (initial if monthly else 2):
             continue
         train["y"] = np.log1p(train.y_raw) if settings["use_log_y"] else train.y_raw
@@ -142,6 +147,11 @@ def rolling_cv(data, settings, freq, regressors=(), events=(), model_class=None)
             prior = prediction.ds - pd.DateOffset(years=1)
         prediction["seasonal_naive"] = prior.map(lookup)
         prediction["active_regressors"] = ", ".join(active)
+        prediction["regressor_projection"] = settings.get("regressor_projection","Carry-forward") if settings["cv_mode"]=="Predictive" else "Retrospective"
+        # Audit assumptions against observed validation values only after forecasting.
+        for col in active:
+            prediction["projected__"+col] = prediction.ds.map(future.set_index("ds")[col])
+            prediction["observed__"+col] = prediction.ds.map(valid.set_index("ds")[col])
         results.append(prediction)
     if not results:
         raise ValueError("No complete eligible folds after checking missing observations and regressor history.")
