@@ -14,7 +14,7 @@ class TestApp(unittest.TestCase):
                                  "Visits":1_700_000-t*2000+150_000*np.cos(t*2*np.pi/12),
                                  "Demand":100+t}).to_csv(index=False).encode()
         cfg={**DEFAULTS,"forecast_end":"2027-12-31","run_backtest":True,
-             "bt_period_months":5,"run_baseline_tests":False}
+             "bt_period_months":5,"run_baseline_tests":False,"regressor_projection":"Seasonal naive"}
         at=AppTest.from_file("../prophet_1.py",default_timeout=90).run()
         self.assertFalse(at.exception)
         at.get("file_uploader")[0].upload("nov.csv",content(47),"text/csv").run()
@@ -23,6 +23,7 @@ class TestApp(unittest.TestCase):
         self.assertFalse(at.exception)
         self.assertFalse(at.error)
         self.assertEqual(at.session_state["forecast_end"],"2027-12-31")
+        self.assertEqual(at.session_state["regressor_projection"],"Seasonal naive")
         self.assertEqual(next(w for w in at.selectbox if w.label=="Demand").value,"Standard")
         next(b for b in at.button if b.label=="Run Forecast").click().run()
         self.assertFalse(at.exception)
@@ -32,6 +33,7 @@ class TestApp(unittest.TestCase):
         self.assertFalse(at.exception)
         self.assertEqual(next(w for w in at.selectbox if w.label=="Demand").value,"Standard")
         self.assertEqual(at.session_state["forecast_end"],"2027-12-31")
+        self.assertEqual(at.session_state["regressor_projection"],"Seasonal naive")
         next(b for b in at.button if b.label=="Run Forecast").click().run()
         self.assertFalse(at.exception)
         self.assertFalse(at.error, str(at.error))
