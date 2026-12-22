@@ -1,10 +1,10 @@
 # Forecast and backtest reproducibility
 
-1. Upload the CSV (date column first, target second). Dates accept ISO YYYY-MM-DD or the selected UK/US slash-date convention.
+1. Upload the CSV (date column first; choose any remaining column as the forecast target, defaulting to the second column). Dates accept ISO YYYY-MM-DD or the selected UK/US slash-date convention.
 2. In Forecast Settings, choose frequency and model parameters, then Apply settings. Monthly defaults: raw target, additive seasonality, Fourier order 3, initial training window 24 months and 12-month evaluation horizon, one month between cutoffs.
 3. For a fixed calendar-year forecast, enter the year-end date (e.g. 2027-12-31). If no fixed end is provided, supplied future rows take priority over the requested number of future periods.
-4. Select regressor treatments, run the forecast, and save the results ZIP. It contains forecast_config.json; the same configuration can be exported separately from the sidebar.
-5. Later, upload the revised CSV, import forecast_config.json, click Apply imported configuration, and Run Forecast. The target/date column names must match; configured active regressors must exist. New columns are excluded by default when importing. Reimport the most recent config if you modified the settings after import. The JSON stores package versions and the app warns on version changes; identical config is not a guarantee of identical output across versions or changed observations.
+4. Select a forecast target and its regressor treatments, run the forecast, and save the results ZIP. It contains forecast_config.json; the same configuration can be exported separately from the sidebar.
+5. Later, upload the revised CSV, import forecast_config.json, click Apply imported configuration, and Run Forecast. Import selects the saved target automatically; the date/target columns and configured active regressors must exist. Switch targets without re-uploading; treatments are remembered per target within the current CSV and the target itself cannot be a regressor. Model/backtest settings are shared until you change or import them. New columns are excluded by default when importing. Reimport the most recent config if you modified the settings after import. The JSON stores package versions and the app warns on version changes; identical config is not a guarantee of identical output across versions or changed observations.
 
 ## Evaluation
 

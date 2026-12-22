@@ -198,7 +198,7 @@ st.markdown(
 with st.expander("How to use this app"):
     st.markdown("""
     **Step 1. Upload your CSV file**  
-    **Step 2. Pick regressors in the sidebar (no re-upload needed)**  
+    **Step 2. Select the forecast target and regressors in the sidebar (no re-upload needed)**  
     **Step 3. Run forecast**  
     **Step 4. (Optional) Backtest + Baseline tests**
     """)
@@ -213,6 +213,7 @@ defaults = {
     "date_col": None,
     "metric_col": None,
     "all_regressors": [],
+    "target_regressor_settings": {},
 }
 for k, v in defaults.items():
     if k not in st.session_state:
@@ -235,7 +236,7 @@ if st.sidebar.button("Apply imported configuration", disabled=config_file is Non
             st.session_state[key] = value
         st.session_state["imported_config"] = imported
         st.session_state["imported_applied_hash"] = None
-        st.sidebar.success("Settings imported. Upload a CSV with the matching metric and regressors.")
+        st.sidebar.success("Settings imported. Upload a CSV containing the saved target and regressors.")
     except Exception as e:
         st.sidebar.error(f"Configuration import failed: {e}")
 if st.sidebar.button("Clear imported column mapping"):
@@ -285,7 +286,7 @@ run_clicked = st.sidebar.button("Run Forecast", type="primary")
 # File upload + parse once
 # ----------------------------
 uploaded_file = st.file_uploader(
-    "Upload your CSV file (first col = date, second col = metric, optional regressors after)",
+    "Upload your CSV file (first column = date; choose the forecast target afterwards)",
     type=["csv"]
 )
 
@@ -304,6 +305,7 @@ if st.session_state.file_hash != fh:
     st.session_state.date_col = None
     st.session_state.metric_col = None
     st.session_state.all_regressors = []
+    st.session_state.target_regressor_settings = {}
 
 
 # Parse data if not already parsed
@@ -314,6 +316,8 @@ if st.session_state.data_raw is None:
             raise ValueError("Duplicate column names detected.")
         if data.empty:
             raise ValueError("The uploaded CSV contains no data.")
+        if len(data.columns) < 2:
+            raise ValueError("The file must have at least two columns: date and a forecast target.")
     except Exception as e:
         st.error(f"CSV parsing failed: {e}")
         st.exception(e)
@@ -321,18 +325,35 @@ if st.session_state.data_raw is None:
     st.session_state.data_raw = data
     st.session_state.cols = list(data.columns)
 
-    if len(data.columns) < 2:
-        st.error("The file must have at least two columns: date + metric.")
-        st.stop()
-
     st.session_state.date_col = data.columns[0]
-    st.session_state.metric_col = data.columns[1]
-    st.session_state.all_regressors = list(data.columns[2:])
 
 data = st.session_state.data_raw.copy()
 date_col = st.session_state.date_col
-metric_col = st.session_state.metric_col
-all_regressors = st.session_state.all_regressors
+target_options = [c for c in data.columns if c != date_col]
+target_key = "forecast_target_" + fh
+imported = st.session_state.get("imported_config")
+apply_mapping = imported is not None and st.session_state.get("imported_applied_hash") != fh
+
+# Apply an imported target before rendering the selector. Validate against the
+# full dataset, but never expose the current target as a regressor.
+if apply_mapping:
+    try:
+        imported_target = imported["metric_column"]
+        if imported_target not in target_options:
+            raise ValueError(f"Imported forecast target '{imported_target}' is missing from this CSV.")
+        validate_columns(imported, date_col, imported_target,
+                         [c for c in target_options if c != imported_target])
+    except ValueError as e:
+        st.error(str(e) + " Clear the imported column mapping to continue with a different dataset.")
+        st.stop()
+    st.session_state[target_key] = imported_target
+if target_key not in st.session_state:
+    st.session_state[target_key] = target_options[0]
+metric_col = st.sidebar.selectbox("Forecast target", target_options, key=target_key,
+                                  help="Choose any non-date column. The target is automatically excluded from regressors.")
+st.session_state.metric_col = metric_col
+all_regressors = [c for c in target_options if c != metric_col]
+st.session_state.all_regressors = all_regressors
 
 st.write("Uploaded Data Preview:", data.head())
 st.info(f"Date column: '{date_col}', Metric column: '{metric_col}'")
@@ -343,22 +364,21 @@ st.info(f"Available regressors: {', '.join(all_regressors) if all_regressors els
 # ----------------------------
 st.sidebar.subheader("Regressor treatments")
 treatments = {}
-imported = st.session_state.get("imported_config")
-if imported is not None:
-    try:
-        validate_columns(imported, date_col, metric_col, all_regressors)
-    except ValueError as e:
-        st.error(str(e) + " Clear the imported column mapping to continue with a different dataset.")
-        st.stop()
-if imported is not None and st.session_state.get("imported_applied_hash") != fh:
-    for c in all_regressors:
-        st.session_state["treatment_" + fh + c] = imported["regressors"].get(c, "Excluded")
+# Keep treatments separately per target so switching between regions cannot
+# silently reuse another region's demand assumptions. Persist outside widget
+# state because Streamlit cleans up widgets not shown on the current rerun.
+saved_treatments = st.session_state.target_regressor_settings
+if apply_mapping:
+    saved_treatments[metric_col] = {c: imported["regressors"].get(c, "Excluded") for c in all_regressors}
     st.session_state["imported_applied_hash"] = fh
+target_treatments = saved_treatments.get(metric_col, {})
 for c in all_regressors:
-    key = "treatment_" + fh + c
-    if key not in st.session_state:
-        st.session_state[key] = "Event flag" if c.lower().startswith("event_") else "Excluded"
+    key = "treatment_" + fh + repr((metric_col, c))
+    if apply_mapping or key not in st.session_state:
+        st.session_state[key] = target_treatments.get(c, "Event flag" if c.lower().startswith("event_") else "Excluded")
     treatments[c] = st.sidebar.selectbox(c, TREATMENTS, key=key)
+saved_treatments[metric_col] = treatments.copy()
+st.session_state.target_regressor_settings = saved_treatments
 event_regressors = [c for c in all_regressors if treatments[c] == "Event flag"]
 selected_regressors = [c for c in all_regressors if treatments[c] in ("Event flag", "Standard")]
 short_cols = [c for c in all_regressors if treatments[c] == "Short-history"]
@@ -370,6 +390,7 @@ config_json = dump_config(settings, treatments, date_col, metric_col, runtime_ve
 st.sidebar.download_button("Export forecast configuration", config_json, file_name="forecast_config.json", mime="application/json")
 if imported and imported.get("runtime_versions") and imported["runtime_versions"] != runtime_versions:
     st.warning("Runtime package versions differ from the imported configuration. Results may differ slightly.")
+st.sidebar.caption("Regressor treatments are remembered separately for each target. Other columns are excluded unless selected (event_ columns default to event flags).")
 st.sidebar.caption("Event flags must be 0 or 1. Blank event values default to zero; blank short-history values remain missing.")
 
 # ----------------------------
