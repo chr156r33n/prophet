@@ -6,6 +6,7 @@ from backtesting import (parse_dates, make_model,
                          raw_predictions, rolling_cv, metrics, comparison, calibrate_intervals)
 from forecast_config import DEFAULTS, TREATMENTS, dump_config, load_config, validate_columns
 from importlib.metadata import version
+from regressor_projection import METHODS, project_regressor
 import pandas as pd
 import numpy as np
 from plotly.io import to_html
@@ -259,7 +260,9 @@ with st.sidebar.form("config_form", clear_on_submit=False):
     st.subheader("Backtest (rolling origin)")
     run_backtest = st.checkbox("Run backtest (CV)", key="run_backtest")
     cv_mode = st.selectbox("Regressor evaluation", ["Predictive","Retrospective"], key="cv_mode",
-                           help="Predictive: carry forward last observed standard regressor; future events default to zero. Retrospective: use held-out regressor values (oracle).")
+                           help="Predictive: project standard regressors using training history only. Retrospective: use held-out regressor values (oracle).")
+    st.selectbox("Standard regressor forecast method", METHODS, key="regressor_projection",
+                 help="Used for missing future values and in predictive CV. Binary standard regressors carry forward; event flags default to zero. Supplied future values override projections in the final forecast.")
     st.caption("Monthly data uses these calendar-month windows:")
     bt_initial_months = st.number_input("Initial training months", min_value=12, max_value=1200, key="bt_initial_months")
     bt_period_months = st.number_input("Months between cutoffs", min_value=1, max_value=1200, key="bt_period_months")
@@ -456,6 +459,7 @@ try:
         if pd.isna(last_actual):
             st.error("No historical (non-null) metric values found to train on.")
             st.stop()
+        first_actual = df.loc[df.y_raw.notna(), "ds"].min()
         historical = df["ds"] <= last_actual
         for reg_col in selected_regressors:
             hist_values = df.loc[historical, reg_col]
@@ -465,8 +469,8 @@ try:
                     hist_values = hist_values.fillna(0.0)
                 else:
                     hist_values = hist_values.ffill()
-                if hist_values.isna().any():
-                    raise ValueError(f"Regressor '{reg_col}' has leading missing historical values. Supply values or use Short-history mode.")
+                if hist_values.loc[df.loc[historical,"ds"] >= first_actual].isna().any():
+                    raise ValueError(f"Regressor '{reg_col}' has missing values during target history. Supply values or use Short-history mode.")
                 df.loc[historical, reg_col] = hist_values
 
         train_df = df.loc[df["y_raw"].notna()].copy()
@@ -491,15 +495,27 @@ try:
             # Include internal historical gaps as well as observed training dates.
             future = pd.concat([df[["ds"]], future[["ds"]]], ignore_index=True).drop_duplicates().sort_values("ds").reset_index(drop=True)
 
+        # Earlier rows may provide regressor-only history, not target predictions.
+        future = future[future.ds >= first_actual].reset_index(drop=True)
         future = future.merge(df[["ds"] + selected_regressors], on="ds", how="left", validate="one_to_one")
         future_mask = future["ds"] > last_actual
+        regressor_assumptions = future.loc[future_mask, ["ds"]].copy()
+        if selected_regressors and future_mask.any():
+            for reg_col in selected_regressors:
+                supplied = future.loc[future_mask, ["ds", reg_col]].set_index("ds")[reg_col]
+                if reg_col in event_regressors:
+                    future.loc[future_mask, reg_col] = supplied.fillna(0).to_numpy()
+                    regressor_assumptions["source__"+reg_col] = np.where(supplied.notna(), "Supplied", "Event default zero")
+                else:
+                    projection = project_regressor(cv_input.loc[cv_input.ds <= last_actual],
+                                                   future.loc[future_mask, "ds"], reg_col, settings, freq, supplied)
+                    future.loc[future_mask, reg_col] = projection.value.to_numpy()
+                    regressor_assumptions["source__"+reg_col] = projection.source.to_numpy()
+                regressor_assumptions[reg_col] = future.loc[future_mask, reg_col].to_numpy()
+            st.subheader("Future regressor assumptions")
+            st.caption("Supplied values override final projections. Predictive CV uses only data available by each cutoff.")
+            st.dataframe(regressor_assumptions)
         for reg_col in selected_regressors:
-            if reg_col in event_regressors:
-                future.loc[future_mask, reg_col] = future.loc[future_mask, reg_col].fillna(0.0)
-            else:
-                # Carry forward the last known value, including supplied future values.
-                filled = future[reg_col].ffill()
-                future.loc[future_mask, reg_col] = filled.loc[future_mask]
             if future[reg_col].isna().any():
                 raise ValueError(f"Regressor '{reg_col}' still contains missing prediction values.")
 
@@ -532,6 +548,8 @@ try:
         cv_df = perf_df = cv_base = perf_base = None
         if run_backtest:
             st.caption("Monthly backtests use complete calendar-month horizons. Overlapping folds are not independent.")
+            if selected_regressors and cv_mode == "Predictive":
+                st.caption("Standard regressor projection method: " + settings["regressor_projection"])
             if selected_regressors and cv_mode == "Retrospective":
                 st.warning("Retrospective/oracle CV uses actual held-out regressor values; not a deployable forecast.")
             if short_cols:
@@ -558,7 +576,7 @@ try:
             render_backtest(cv_base, "Baseline-only backtest (no regressors)")
 
         # Combine history + predictions for matrix, using raw scale
-        hist = df[["ds", "y_raw"]].copy()
+        hist = df.loc[df.ds >= first_actual, ["ds", "y_raw"]].copy()
         combined = pd.merge(
             hist,
             pred[["ds", "yhat_raw", "yhat_lower_raw", "yhat_upper_raw", "prophet_lower_raw", "prophet_upper_raw", "calibration_n"]],
@@ -702,6 +720,8 @@ try:
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w") as zf:
             zf.writestr("forecast_config.json", config_json)
+            if selected_regressors and not regressor_assumptions.empty:
+                zf.writestr("future_regressor_values.csv", regressor_assumptions.to_csv(index=False))
             if scenario is not None:
                 zf.writestr("short_history_scenarios.csv", scenario.to_csv(index=False))
             if event_impact is not None:
